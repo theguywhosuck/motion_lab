@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Motion Lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10131c;color:#e9edf7;font:16px system-ui}main{max-width:1000px;margin:auto;padding:24px}h1{margin:0;color:#83f5cf}p{color:#aab5c9}button{background:#263348;color:white;border:1px solid #46546b;border-radius:10px;padding:12px 18px;font:inherit;cursor:pointer}button:disabled{opacity:.45;cursor:default}#start{background:#83f5cf;color:#10231f}section{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0}.stage{position:relative;background:#181e2b;border:1px solid #334056;border-radius:18px;overflow:hidden;aspect-ratio:16/9;display:grid;place-items:center}canvas{width:100%;height:100%;position:absolute;inset:0;object-fit:contain}video{display:none}#hint{padding:20px;text-align:center;color:#aab5c9}label{display:inline-flex;align-items:center;gap:8px}#status{font-size:14px;color:#83f5cf}small{color:#aab5c9}
+</style>
+<main><h1>Motion Lab</h1><p>Webcam body tracking · Record and export pose landmarks</p>
+<div class="stage"><div id="hint">Start your camera to see the skeleton.</div><video id="video" playsinline muted></video><canvas id="canvas" width="960" height="540"></canvas></div>
+<section><button id="start">Start camera</button><button id="record" disabled>Record</button><button id="save" disabled>Export JSON</button><button id="glb" disabled>Export GLB</button></section>
+<section><label>Recording countdown <select id="delay" style="background:#263348;color:white;border:1px solid #46546b;border-radius:8px;padding:8px;font:inherit"><option value="0">No countdown</option><option value="3">3 seconds</option><option value="5">5 seconds</option><option value="10">10 seconds</option></select></label></section>
+<section><label><input id="mirror" type="checkbox" checked> Mirror view</label><label><input id="overlay" type="checkbox" checked> Show camera</label></section>
+<div id="status" role="status">Ready</div><p><small>Use a well-lit space with your whole body in frame. Camera access requires localhost or HTTPS. Tracking libraries and the model load from the internet. Video is processed in your browser.</small></p></main>
+<div id="countdown" hidden style="position:fixed;inset:0;pointer-events:none;display:none;place-items:center;z-index:5;font-size:clamp(72px,18vw,180px);font-weight:800;color:#83f5cf;text-shadow:0 3px 20px #000" aria-hidden="true"></div>
+<script type="module">
+const $=id=>document.getElementById(id);
+const video=$('video'),canvas=$('canvas'),ctx=canvas.getContext('2d');
+let tracker,stream,running=false,recording=false,frames=[],origin=0,last=-1,raf=0;
+let countdownTimer=null,counting=false;
+const edges=[[11,12],[11,13],[13,15],[15,17],[15,19],[15,21],[12,14],[14,16],[16,18],[16,20],[16,22],[11,23],[12,24],[23,24],[23,25],[25,27],[27,29],[29,31],[27,31],[24,26],[26,28],[28,30],[30,32],[28,32],[0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8]];
+function draw(result){
+ const w=canvas.width,h=canvas.height;
+ ctx.clearRect(0,0,w,h);ctx.save();
+ if($('mirror').checked){ctx.translate(w,0);ctx.scale(-1,1)}
+ if($('overlay').checked)ctx.drawImage(video,0,0,w,h);
+ const pts=result.landmarks[0];
+ if(pts){
+ const visible=p=>(p.visibility??1)>.55;
+ ctx.lineWidth=Math.max(2,w/260);ctx.strokeStyle='#55f6c2';ctx.lineCap='round';
+ for(const [a,b] of edges){if(!visible(pts[a])||!visible(pts[b]))continue;ctx.beginPath();ctx.moveTo(pts[a].x*w,pts[a].y*h);ctx.lineTo(pts[b].x*w,pts[b].y*h);ctx.stroke()}
+ ctx.fillStyle='#ffce70';for(const p of pts){if(!visible(p))continue;ctx.beginPath();ctx.arc(p.x*w,p.y*h,w/190,0,Math.PI*2);ctx.fill()}
+ }
+ ctx.restore();
+}
+function tick(){
+ if(!running)return;
+ try{
+ if(video.readyState>=2&&video.currentTime!==last){
+ last=video.currentTime;
+ const t=performance.now(),r=tracker.detectForVideo(video,t);
+ draw(r);
+ if(recording&&r.landmarks[0]){frames.push({timeMs:Math.round(t-origin),landmarks:r.landmarks[0],worldLandmarks:r.worldLandmarks[0]??null})}
+ if(!counting)$('status').textContent=(recording?'Recording · '+frames.length+' frames':r.landmarks.length?'Body detected':'Looking for a body…');
+ }
+ raf=requestAnimationFrame(tick);
+ }catch(e){stop();$('status').textContent='Tracking error: '+e.message}
+}
+function stop(){
+ cancelCountdown();
+ running=false;recording=false;cancelAnimationFrame(raf);
+ if(stream)stream.getTracks().forEach(t=>t.stop());
+ video.srcObject=null;$('start').textContent='Start camera';$('record').disabled=true;$('record').textContent='Record';$('save').disabled=!frames.length;$('glb').disabled=!frames.length;
+}
+$('start').onclick=async()=>{
+ if(running){stop();$('status').textContent='Camera stopped';return}
+ $('start').disabled=true;$('status').textContent='Loading tracker and camera…';
+ try{
+ if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera requires localhost or HTTPS');
+ stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720}},audio:false});
+ video.srcObject=stream;await video.play();
+ if(!tracker){
+ const {PoseLandmarker,FilesetResolver}=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs');
+ const files=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm');
+ tracker=await PoseLandmarker.createFromOptions(files,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'},runningMode:'VIDEO',numPoses:1});
+ }
+ canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+ document.querySelector('.stage').style.aspectRatio=canvas.width+'/'+canvas.height;
+ $('hint').style.display='none';running=true;last=-1;$('start').textContent='Stop camera';$('record').disabled=false;tick();
+ }catch(e){stop();$('status').textContent='Could not start: '+e.message}
+ finally{$('start').disabled=false}
+};
+function cancelCountdown(){
+ clearInterval(countdownTimer);countdownTimer=null;counting=false;
+ $('countdown').hidden=true;$('countdown').style.display='none';
+ $('delay').disabled=false;
+ if(!recording)$('record').textContent='Record';
+}
+function beginRecording(){
+ cancelCountdown();if(!running)return;
+ frames=[];origin=performance.now();recording=true;
+ $('record').textContent='Stop recording';$('save').disabled=true;$('glb').disabled=true;
+ $('status').textContent='Recording';
+}
+$('record').onclick=()=>{
+ if(counting){cancelCountdown();$('status').textContent='Countdown cancelled';return}
+ if(recording){
+   recording=false;$('record').textContent='Record';$('save').disabled=!frames.length;
+   $('glb').disabled=!frames.length;$('status').textContent='Recording saved in memory';return;
+ }
+ const seconds=Number($('delay').value);
+ if(!seconds){beginRecording();return}
+ counting=true;$('delay').disabled=true;$('record').textContent='Cancel countdown';
+ const end=performance.now()+seconds*1000;
+ $('countdown').hidden=false;$('countdown').style.display='grid';
+ function updateCountdown(){
+   const left=Math.ceil((end-performance.now())/1000);
+   if(left<=0){beginRecording();return}
+   $('countdown').textContent=left;$('status').textContent='Recording starts in '+left+'s';
+ }
+ updateCountdown();countdownTimer=setInterval(updateCountdown,100);
+};
+$('save').onclick=()=>{
+ const blob=new Blob([JSON.stringify({format:'motion-lab-pose-v1',coordinates:'MediaPipe normalized image landmarks and world landmarks in meters; view mirroring is display only',frames})],{type:'application/json'});
+ const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='motion-capture.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+window.addEventListener('pagehide',stop);
+
+// Build a binary glTF with a skinned mesh and animated joint translations.
+function makeGLB(samples){
+ const chunks=[],views=[],accessors=[];let offset=0;
+ const align=n=>(n+3)&~3;
+ function accessor(array,type,component,count,extra={}){
+   const bytes=new Uint8Array(array.buffer,array.byteOffset,array.byteLength);
+   const view=views.length;views.push({buffer:0,byteOffset:offset,byteLength:bytes.length});
+   chunks.push({offset,bytes});offset=align(offset+bytes.length);
+   const id=accessors.length;accessors.push({bufferView:view,componentType:component,count,type,...extra});return id;
+ }
+ const valid=samples.filter(f=>f.worldLandmarks?.length===33);
+ if(!valid.length)throw Error('No 3D pose data recorded');
+ const point=p=>[p.x,-p.y,-p.z];
+ const poses=valid.map(f=>f.worldLandmarks.map(point));
+ // MediaPipe world landmarks are hip-centered. Estimate camera-relative
+ // hip motion from image position and the apparent size of the torso.
+ const aspect=canvas.width/canvas.height || 16/9;
+ const focal=.9; // approximate focal length in image-width units
+ let filtered=null,initial=null;
+ const rootOffsets=valid.map((frame,idx)=>{
+   const image=frame.landmarks,world=frame.worldLandmarks;
+   const hip=[(image[23].x+image[24].x)/2,(image[23].y+image[24].y)/2];
+   const pairs=[[11,23],[12,24],[11,12],[23,24]];
+   const estimates=[];
+   for(const [a,b] of pairs){
+     if((image[a].visibility??1)<.55||(image[b].visibility??1)<.55)continue;
+     const dw=Math.hypot(world[a].x-world[b].x,world[a].y-world[b].y);
+     const di=Math.hypot(image[a].x-image[b].x,(image[a].y-image[b].y)/aspect);
+     if(di>.015&&dw>.02)estimates.push(focal*dw/di);
+   }
+   estimates.sort((a,b)=>a-b);
+   const depth=estimates.length?Math.max(.5,Math.min(12,estimates[Math.floor(estimates.length/2)])):(filtered?-filtered[2]:3);
+   const raw=[(hip[0]-.5)*depth/focal,-(hip[1]-.5)*depth/(aspect*focal),-depth];
+   // Smooth translation to reduce jitter in the exported root motion.
+   filtered=filtered?raw.map((v,k)=>filtered[k]+.25*(v-filtered[k])):raw;
+   if(!initial)initial=filtered.slice();
+   return filtered.map((v,k)=>v-initial[k]);
+ });
+ // Keep the hip center at the origin of the rig.
+ const center=poses[0][23].map((v,i)=>(v+poses[0][24][i])/2);
+ for(let i=0;i<poses.length;i++)for(const p of poses[i])for(let k=0;k<3;k++)p[k]+=rootOffsets[i][k]-center[k];
+ const pos=[],joints=[],weights=[],indices=[];
+ function vertex(p,j){pos.push(...p);joints.push(j,0,0,0);weights.push(1,0,0,0)}
+ const radius=.012,sides=8;
+ const bones=edges.filter(([a,b])=>a!==b);
+ for(const [a,b] of bones){
+   const A=poses[0][a],B=poses[0][b],d=B.map((v,i)=>v-A[i]);
+   const len=Math.hypot(...d);if(len<1e-6)continue;
+   const n=d.map(v=>v/len);
+   const ref=Math.abs(n[1])<.9?[0,1,0]:[1,0,0];
+   const cross=(u,v)=>[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+   let u=cross(n,ref);const ul=Math.hypot(...u);u=u.map(v=>v/ul);const v=cross(n,u);
+   const base=pos.length/3;
+   for(const [p,j] of [[A,a],[B,b]])for(let s=0;s<sides;s++){
+     const t=2*Math.PI*s/sides;vertex(p.map((x,k)=>x+radius*(u[k]*Math.cos(t)+v[k]*Math.sin(t))),j);
+   }
+   for(let s=0;s<sides;s++){const q=(s+1)%sides;indices.push(base+s,base+q,base+sides+s,base+q,base+sides+q,base+sides+s)}
+ }
+ // Small octahedra make the joints visible.
+ const dirs=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+ const faces=[[0,2,4],[4,2,1],[1,2,5],[5,2,0],[4,3,0],[1,3,4],[5,3,1],[0,3,5]];
+ for(let j=0;j<33;j++){
+   const base=pos.length/3;for(const d of dirs)vertex(poses[0][j].map((v,k)=>v+d[k]*.021),j);
+   for(const f of faces)indices.push(...f.map(i=>base+i));
+ }
+ const bounds=[0,1,2].map(k=>[Math.min(...poses[0].map(p=>p[k])),Math.max(...poses[0].map(p=>p[k]))]);
+ // POSITION bounds must describe the actual mesh.
+ const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
+ for(let i=0;i<pos.length;i++){const k=i%3;min[k]=Math.min(min[k],pos[i]);max[k]=Math.max(max[k],pos[i])}
+ const P=accessor(new Float32Array(pos),'VEC3',5126,pos.length/3,{min,max});
+ const J=accessor(new Uint16Array(joints),'VEC4',5123,joints.length/4);
+ const W=accessor(new Float32Array(weights),'VEC4',5126,weights.length/4);
+ const I=accessor(new Uint32Array(indices),'SCALAR',5125,indices.length);
+ const inverse=[];
+ for(const p of poses[0])inverse.push(1,0,0,0,0,1,0,0,0,0,1,0,-p[0],-p[1],-p[2],1);
+ const IBM=accessor(new Float32Array(inverse),'MAT4',5126,33);
+ const nodes=[{name:'Motion rig',children:Array.from({length:34},(_,i)=>i+1)},{name:'Stick mesh',mesh:0,skin:0}];
+ const names=['Nose','Left eye inner','Left eye','Left eye outer','Right eye inner','Right eye','Right eye outer','Left ear','Right ear','Mouth left','Mouth right','Left shoulder','Right shoulder','Left elbow','Right elbow','Left wrist','Right wrist','Left pinky','Right pinky','Left index','Right index','Left thumb','Right thumb','Left hip','Right hip','Left knee','Right knee','Left ankle','Right ankle','Left heel','Right heel','Left toe','Right toe'];
+ for(let j=0;j<33;j++)nodes.push({name:names[j],translation:poses[0][j]});
+ const t0=valid[0].timeMs;
+ const times=valid.map(f=>(f.timeMs-t0)/1000);
+ const T=accessor(new Float32Array(times),'SCALAR',5126,times.length,{min:[0],max:[times.at(-1)]});
+ const samplers=[],channels=[];
+ for(let j=0;j<33;j++){
+   const out=accessor(new Float32Array(poses.flatMap(p=>p[j])),'VEC3',5126,poses.length);
+   samplers.push({input:T,output:out,interpolation:'LINEAR'});
+   channels.push({sampler:j,target:{node:j+2,path:'translation'}});
+ }
+ const doc={asset:{version:'2.0',generator:'Motion Lab'},scene:0,scenes:[{nodes:[0]}],nodes,
+ meshes:[{primitives:[{attributes:{POSITION:P,JOINTS_0:J,WEIGHTS_0:W},indices:I,material:0}]}],
+ materials:[{name:'Mint',doubleSided:true,pbrMetallicRoughness:{baseColorFactor:[.08,.9,.65,1],metallicFactor:0,roughnessFactor:.8}}],
+ skins:[{joints:Array.from({length:33},(_,i)=>i+2),inverseBindMatrices:IBM,skeleton:0}],
+ animations:[{name:'Motion capture',samplers,channels}],buffers:[{byteLength:offset}],bufferViews:views,accessors};
+ const json=new TextEncoder().encode(JSON.stringify(doc)),jl=align(json.length);
+ const out=new Uint8Array(12+8+jl+8+offset),dv=new DataView(out.buffer);
+ dv.setUint32(0,0x46546c67,true);dv.setUint32(4,2,true);dv.setUint32(8,out.length,true);
+ dv.setUint32(12,jl,true);dv.setUint32(16,0x4e4f534a,true);out.fill(32,20,20+jl);out.set(json,20);
+ const bin=20+jl;dv.setUint32(bin,offset,true);dv.setUint32(bin+4,0x004e4942,true);
+ for(const c of chunks)out.set(c.bytes,bin+8+c.offset);
+ return new Blob([out],{type:'model/gltf-binary'});
+}
+$('glb').onclick=()=>{
+ try{
+   const url=URL.createObjectURL(makeGLB(frames)),a=document.createElement('a');
+   a.href=url;a.download='motion-rig.glb';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }catch(e){$('status').textContent='GLB export failed: '+e.message}
+};
+</script></html>
